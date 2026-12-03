@@ -5,16 +5,16 @@ Projeto acadêmico de Sistemas Distribuídos: o coordenador coleta dados meteoro
 ## Execução em Windows
 
 1. Baixe o repositório (Code > Download ZIP) e extraia nos computadores. Instale Python 3.9+ se ainda não estiver instalado.
-2. No computador principal, abra `INICIAR_COORDENADOR.bat` e acesse http://localhost:8000 no navegador.
+2. No computador principal, abra `INICIAR_COORDENADOR.bat`. Ele inicia o coordenador, um worker local e abre http://localhost:8000 automaticamente.
 3. No mesmo computador ou nos demais, abra `INICIAR_WORKER.bat`. Digite o IPv4 do coordenador (obtido com `ipconfig`) e um nome exclusivo por worker. Para o próprio computador, deixe o IP em branco.
-4. No painel, confira os workers online e clique em **Consultar Open-Meteo**. Se não houver internet, clique em **Demonstração offline**, que usa dados sintéticos explicitamente identificados.
+4. No painel, confira os workers online e clique em **Consultar Open-Meteo**. Se não houver internet, clique em **Demonstração offline**, que usa dados sintéticos explicitamente identificados. A opção de cadência visual (ligada por padrão no modo offline) espera 0,65 s por tarefa para facilitar a apresentação; desmarque para medir o tempo sem essa espera. O painel mostra a arquitetura, as 72 tarefas e os IPs candidatos para novos workers. Fechar o coordenador também encerra o worker local iniciado por ele.
 
 Computadores físicos devem estar na mesma rede e conseguir acessar a porta TCP 8000 do coordenador. Se o Windows perguntar, autorize Python em uma rede privada confiável. Em redes de faculdade, o isolamento entre dispositivos pode impedir a conexão; ensaie antes ou use uma rede privada/hotspot que permita comunicação. Não exponha este servidor na internet.
 
 ## Execução por terminal (qualquer SO)
 
 ```sh
-python dwa.py server
+python dwa.py server --open-browser --local-worker
 python dwa.py worker http://localhost:8000 --name Notebook-1
 python dwa.py worker http://192.168.1.10:8000 --name Notebook-2
 ```
@@ -23,13 +23,13 @@ Execute cada comando em terminal/computador separado. Substitua o IP pelo IPv4 r
 
 ## Demonstração de falha (opcional)
 
-Com o coordenador ativo, mas sem workers normais, inicie:
+Para esta demonstração, inicie o coordenador manualmente com `python dwa.py server --open-browser` (sem `--local-worker` e sem outros workers normais), e em outro terminal:
 
 ```sh
 python dwa.py worker http://localhost:8000 --name Falha --fail-once
 ```
 
-Clique em Demonstração offline. Esse worker recebe uma tarefa e encerra antes de entregar o resultado. Aguarde a mensagem de falha no terminal e inicie um worker normal (ou dois). Após aproximadamente 8 segundos da atribuição, a tarefa volta à fila. O painel registra a recuperação e o processamento termina. Não há atraso artificial no processamento.
+Clique em Demonstração offline. Esse worker recebe uma tarefa e encerra antes de entregar o resultado. Aguarde a mensagem de falha no terminal e inicie um worker normal (ou dois). Após aproximadamente 8 segundos da atribuição, a tarefa volta à fila. O painel registra a recuperação e o processamento termina. Desmarque a cadência visual se quiser executar sem atraso didático. O tempo da demonstração com cadência não é um benchmark.
 
 ## Como explicar
 
@@ -43,8 +43,8 @@ Clique em Demonstração offline. Esse worker recebe uma tarefa e encerra antes 
 ## Apresentação (5–7 minutos)
 
 1. Problema e arquitetura (1 min).
-2. Abrir coordenador e dois workers, mostrar conexão (1 min).
-3. Executar análise e mostrar resultados e tarefas por worker (1 min).
+2. Abrir o inicializador, mostrar o worker local e conectar outro worker pelo guia do painel (1 min).
+3. Executar demonstração offline com cadência visual e mostrar o fluxo, as células de tarefa e os resultados por worker (1 min).
 4. Demonstrar falha controlada com o comando acima (1–2 min).
 5. Explicar limites e concluir (1 min).
 

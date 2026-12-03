@@ -6,7 +6,9 @@ import json
 import math
 import random
 import socket
-import statistics
+import subprocess
+import sys
+import webbrowser
 import threading
 import time
 import urllib.error
@@ -20,11 +22,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 YEAR = 2024
 LEASE = 8
+PRESENTATION_DELAY = 0.65
+PORT = 8000
+LAN_IPS = []
 CITIES = [('São Paulo',-23.55,-46.63),('Rio de Janeiro',-22.91,-43.17),('Curitiba',-25.43,-49.27),('Recife',-8.05,-34.88),('Brasília',-15.79,-47.88),('Manaus',-3.12,-60.02)]
 CACHE = ROOT / 'cache-open-meteo-2024.json'
 FIELDS = ('temperature_2m','precipitation')
 LOCK = threading.Lock()
-STATE = dict(phase='idle', source=None, error=None, tasks={}, workers={}, events=[], recovered=0, started=None, elapsed=None)
+STATE = dict(phase='idle', source=None, error=None, tasks={}, workers={}, events=[], recovered=0, started=None, elapsed=None, presentation=False)
 
 
 def request(url, data=None, timeout=12):
@@ -77,7 +82,7 @@ def event(message):
     STATE['events'] = STATE['events'][-150:]
 
 
-def prepare(mode):
+def prepare(mode, presentation):
     try:
         data, source = live_data() if mode=='live' else demo_data()
         tasks = {}
@@ -86,7 +91,7 @@ def prepare(mode):
             for month in range(1,13):
                 end=offset+calendar.monthrange(YEAR,month)[1]*24
                 key=f'{city}-{month:02d}'
-                tasks[key] = dict(id=key, city=city, month=month, temperature=series['temperature_2m'][offset:end], rain=series['precipitation'][offset:end], status='pending', attempt=0)
+                tasks[key] = dict(id=key, city=city, month=month, temperature=series['temperature_2m'][offset:end], rain=series['precipitation'][offset:end], status='pending', attempt=0, presentation=presentation)
                 offset=end
         with LOCK:
             STATE.update(phase='running', source=source, tasks=tasks, started=time.monotonic())
@@ -97,13 +102,14 @@ def prepare(mode):
             event('Falha na coleta. Use a demonstração offline ou tente novamente.')
 
 
-def start(mode):
+def start(mode, presentation=False):
+    presentation = bool(presentation and mode == 'demo')
     with LOCK:
         if STATE['phase'] in ('loading','running'):
             return False
-        STATE.update(phase='loading', source=None, error=None, tasks={}, events=[], recovered=0, started=None, elapsed=None)
+        STATE.update(phase='loading', source=None, error=None, tasks={}, events=[], recovered=0, started=None, elapsed=None, presentation=presentation)
         event('Preparando dados da API...' if mode=='live' else 'Preparando dados sintéticos...')
-    threading.Thread(target=prepare,args=(mode,),daemon=True).start()
+    threading.Thread(target=prepare,args=(mode,presentation),daemon=True).start()
     return True
 
 
@@ -128,7 +134,7 @@ def claim(worker):
                 token=uuid.uuid4().hex
                 task.update(status='assigned',worker=worker,token=token,deadline=now+LEASE,attempt=task['attempt']+1)
                 event(f"{worker} recebeu {task['id']}.")
-                return {k:task[k] for k in ('id','city','month','temperature','rain','token')}
+                return {k:task[k] for k in ('id','city','month','temperature','rain','token','presentation')}
         return None
 
 
@@ -172,7 +178,7 @@ def snapshot():
             lows=[r['min'] for r in rows if r['min'] is not None]
             highs=[r['max'] for r in rows if r['max'] is not None]
             cities.append(dict(city=city, months=len(rows), mean=round(sum(r['temp_sum'] for r in rows)/count,2) if count else None, minimum=min(lows) if lows else None, maximum=max(highs) if highs else None, rain=round(sum(r['rain_sum'] for r in rows),2) if any(r['rain_count'] for r in rows) else None, count=count))
-        return dict(phase=STATE['phase'], source=STATE['source'],error=STATE['error'],total=len(tasks),done=len(done),pending=sum(t['status']=='pending' for t in tasks),assigned=sum(t['status']=='assigned' for t in tasks),recovered=STATE['recovered'],elapsed=STATE['elapsed'],workers=[dict(name=w,online=now-last<=LEASE,done=counts[w],working=sum(t['status']=='assigned' and t['worker']==w for t in tasks)) for w,last in STATE['workers'].items()],cities=cities,events=STATE['events'][-100:])
+        return dict(presentation=STATE['presentation'], port=PORT, addresses=LAN_IPS, tasks=[dict(id=t['id'], city=t['city'], month=t['month'], status=t['status'], worker=t.get('worker') if t['status']!='pending' else None, attempt=t['attempt']) for t in tasks], phase=STATE['phase'], source=STATE['source'],error=STATE['error'],total=len(tasks),done=len(done),pending=sum(t['status']=='pending' for t in tasks),assigned=sum(t['status']=='assigned' for t in tasks),recovered=STATE['recovered'],elapsed=STATE['elapsed'],workers=[dict(name=w,online=now-last<=LEASE,done=counts[w],working=sum(t['status']=='assigned' and t['worker']==w for t in tasks)) for w,last in STATE['workers'].items()],cities=cities,events=STATE['events'][-100:])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -191,7 +197,7 @@ class Handler(BaseHTTPRequestHandler):
             data=json.loads(self.rfile.read(size))
             if self.path=='/api/start':
                 if data['mode'] not in ('live','demo'): raise ValueError('Modo inválido')
-                self.send_data({'ok':start(data['mode'])})
+                self.send_data({'ok':start(data['mode'], data.get('presentation', False))})
             elif self.path=='/api/claim': self.send_data({'task':claim(str(data['worker'])[:80])})
             elif self.path=='/api/result': self.send_data({'ok':complete(data)})
             else: self.send_data({'error':'Não encontrado'},404)
@@ -211,6 +217,8 @@ def run_worker(url,name,fail_once=False):
             if fail_once:
                 print('Falha simulada: encerrando antes de devolver o resultado.',flush=True)
                 return
+            if task.get('presentation'):
+                time.sleep(PRESENTATION_DELAY)  # Cadência didática; não é benchmark.
             result=calculate(task)
             accepted=request(url+'/api/result',dict(id=task['id'],token=task['token'],worker=name,result=result))['ok']
             print('Concluído' if accepted else 'Tarefa expirada; resultado descartado',flush=True)
@@ -219,17 +227,47 @@ def run_worker(url,name,fail_once=False):
             time.sleep(2)
 
 
+def lan_addresses():
+    """Endereços candidatos; VPN e adaptadores virtuais podem aparecer."""
+    try:
+        addresses = {item[4][0] for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+        return sorted(ip for ip in addresses if not ip.startswith(('127.', '169.254.')) and ip != '0.0.0.0')
+    except OSError:
+        return []
+
+
 def main():
+    global PORT, LAN_IPS
     parser=argparse.ArgumentParser(description=__doc__)
     sub=parser.add_subparsers(dest='role',required=True)
     p=sub.add_parser('server'); p.add_argument('--port',type=int,default=8000)
+    p.add_argument('--open-browser',action='store_true'); p.add_argument('--local-worker',action='store_true')
     p=sub.add_parser('worker'); p.add_argument('url'); p.add_argument('--name',default=socket.gethostname()); p.add_argument('--fail-once',action='store_true')
     args=parser.parse_args()
     try:
         if args.role=='server':
             server=ThreadingHTTPServer(('0.0.0.0',args.port),Handler)
-            print(f'Painel: http://localhost:{args.port} | Para outros PCs, use o IPv4 deste computador (ipconfig).',flush=True)
-            server.serve_forever()
+            PORT=server.server_address[1]
+            LAN_IPS=lan_addresses()
+            url=f'http://localhost:{PORT}'
+            print(f'Painel: {url}',flush=True)
+            print('IPs para outros PCs: '+(', '.join(LAN_IPS) or 'consulte ipconfig'),flush=True)
+            child=None
+            try:
+                if args.local_worker:
+                    child=subprocess.Popen([sys.executable, str(ROOT/'dwa.py'), 'worker', url, '--name', socket.gethostname()+' (local)'])
+                if args.open_browser:
+                    threading.Thread(target=webbrowser.open,args=(url,),daemon=True).start()
+                server.serve_forever()
+            finally:
+                server.server_close()
+                if child is not None and child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
         else: run_worker(args.url,args.name,args.fail_once)
     except KeyboardInterrupt: pass
 
