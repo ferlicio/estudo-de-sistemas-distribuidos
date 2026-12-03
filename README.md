@@ -6,8 +6,8 @@ Projeto acadêmico de Sistemas Distribuídos: o coordenador coleta dados meteoro
 
 1. Baixe o repositório (Code > Download ZIP) e extraia nos computadores. Instale Python 3.9+ se ainda não estiver instalado.
 2. No computador principal, abra `INICIAR_COORDENADOR.bat`. Ele inicia o coordenador, um worker local e abre http://localhost:8000 automaticamente.
-3. No mesmo computador ou nos demais, abra `INICIAR_WORKER.bat`. Digite o IPv4 do coordenador (obtido com `ipconfig`) e um nome exclusivo por worker. Para o próprio computador, deixe o IP em branco.
-4. No painel, confira os workers online e clique em **Consultar Open-Meteo**. Se não houver internet, clique em **Demonstração offline**, que usa dados sintéticos explicitamente identificados. A opção de cadência visual (ligada por padrão no modo offline) espera 0,65 s por tarefa para facilitar a apresentação; desmarque para medir o tempo sem essa espera. O painel mostra a arquitetura, as 72 tarefas e os IPs candidatos para novos workers. Fechar o coordenador também encerra o worker local iniciado por ele.
+3. Para adicionar workers no computador principal, clique em **Iniciar worker local** no painel (até seis processos locais). Nos demais computadores, abra `INICIAR_WORKER.bat`. Digite o IPv4 do coordenador (obtido com `ipconfig`) e um nome exclusivo por worker. Para o próprio computador, deixe o IP em branco.
+4. No painel, confira os workers online e clique em **Consultar Open-Meteo**. Se não houver internet, clique em **Demonstração offline**, que usa dados sintéticos explicitamente identificados. A opção de cadência visual (ligada por padrão no modo offline) espera 0,65 s por tarefa para facilitar a apresentação; desmarque para medir o tempo sem essa espera. O painel mostra a arquitetura, as 72 tarefas e os IPs candidatos para novos workers. Ao encerrar normalmente o coordenador (Ctrl+C), todos os workers locais iniciados por ele também são encerrados. Os botões de controle de processos só funcionam no navegador local em http://localhost:8000.
 
 Computadores físicos devem estar na mesma rede e conseguir acessar a porta TCP 8000 do coordenador. Se o Windows perguntar, autorize Python em uma rede privada confiável. Em redes de faculdade, o isolamento entre dispositivos pode impedir a conexão; ensaie antes ou use uma rede privada/hotspot que permita comunicação. Não exponha este servidor na internet.
 
@@ -22,6 +22,10 @@ python dwa.py worker http://192.168.1.10:8000 --name Notebook-2
 Execute cada comando em terminal/computador separado. Substitua o IP pelo IPv4 real. Se necessário, use `python3` ou `py -3`. Para duas instâncias no mesmo PC, use `localhost` e nomes diferentes. Isso comprova processos separados, não máquinas físicas diferentes.
 
 ## Demonstração de falha (opcional)
+
+Pelo painel: abra o inicializador, adicione dois workers locais, execute a demonstração offline com cadência visual e clique em **Encerrar último worker local** enquanto ele estiver processando. Se ele tinha uma tarefa atribuída, ela será recuperada após a expiração da concessão (8 s) e executada por outro worker. O botão não falsifica tarefas nem resultados.
+
+Para uma falha garantida, use o procedimento por terminal abaixo.
 
 Para esta demonstração, inicie o coordenador manualmente com `python dwa.py server --open-browser` (sem `--local-worker` e sem outros workers normais), e em outro terminal:
 
@@ -43,9 +47,9 @@ Clique em Demonstração offline. Esse worker recebe uma tarefa e encerra antes 
 ## Apresentação (5–7 minutos)
 
 1. Problema e arquitetura (1 min).
-2. Abrir o inicializador, mostrar o worker local e conectar outro worker pelo guia do painel (1 min).
+2. Abrir o inicializador, mostrar o worker local e iniciar outro pelo botão do painel (1 min). Opcionalmente, conectar um notebook físico com o guia.
 3. Executar demonstração offline com cadência visual e mostrar o fluxo, as células de tarefa e os resultados por worker (1 min).
-4. Demonstrar falha controlada com o comando acima (1–2 min).
+4. Encerrar um worker em execução pelo painel e mostrar a recuperação (1–2 min).
 5. Explicar limites e concluir (1 min).
 
 Python é interpretado: não é necessário build manual. Caso o professor peça validação de compilação, `python -m py_compile dwa.py` valida sintaxe e gera bytecode; depois execute os comandos acima.

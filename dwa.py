@@ -25,6 +25,11 @@ LEASE = 8
 PRESENTATION_DELAY = 0.65
 PORT = 8000
 LAN_IPS = []
+LOCAL_LIMIT = 6
+LOCAL_LOCK = threading.Lock()
+LOCAL_PROCESSES = {}
+LOCAL_SEQUENCE = 0
+LOCAL_CLOSING = False
 CITIES = [('São Paulo',-23.55,-46.63),('Rio de Janeiro',-22.91,-43.17),('Curitiba',-25.43,-49.27),('Recife',-8.05,-34.88),('Brasília',-15.79,-47.88),('Manaus',-3.12,-60.02)]
 CACHE = ROOT / 'cache-open-meteo-2024.json'
 FIELDS = ('temperature_2m','precipitation')
@@ -181,27 +186,106 @@ def snapshot():
         return dict(presentation=STATE['presentation'], port=PORT, addresses=LAN_IPS, tasks=[dict(id=t['id'], city=t['city'], month=t['month'], status=t['status'], worker=t.get('worker') if t['status']!='pending' else None, attempt=t['attempt']) for t in tasks], phase=STATE['phase'], source=STATE['source'],error=STATE['error'],total=len(tasks),done=len(done),pending=sum(t['status']=='pending' for t in tasks),assigned=sum(t['status']=='assigned' for t in tasks),recovered=STATE['recovered'],elapsed=STATE['elapsed'],workers=[dict(name=w,online=now-last<=LEASE,done=counts[w],working=sum(t['status']=='assigned' and t['worker']==w for t in tasks)) for w,last in STATE['workers'].items()],cities=cities,events=STATE['events'][-100:])
 
 
+def managed_workers():
+    with LOCAL_LOCK:
+        return [name for name, process in LOCAL_PROCESSES.items() if process.poll() is None]
+
+
+def launch_local():
+    global LOCAL_SEQUENCE
+    with LOCAL_LOCK:
+        if LOCAL_CLOSING:
+            raise ValueError('Coordenador encerrando.')
+        for name, process in list(LOCAL_PROCESSES.items()):
+            if process.poll() is not None:
+                del LOCAL_PROCESSES[name]
+        if len(LOCAL_PROCESSES) >= LOCAL_LIMIT:
+            raise ValueError(f'Limite de {LOCAL_LIMIT} workers locais.')
+        LOCAL_SEQUENCE += 1
+        name = f'Local-{LOCAL_SEQUENCE}'
+        process = subprocess.Popen([sys.executable, str(ROOT/'dwa.py'), 'worker', f'http://127.0.0.1:{PORT}', '--name', name], stdin=subprocess.DEVNULL)
+        LOCAL_PROCESSES[name] = process
+        return name
+
+
+def terminate_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def stop_local():
+    with LOCAL_LOCK:
+        active = [name for name, process in LOCAL_PROCESSES.items() if process.poll() is None]
+        if not active:
+            raise ValueError('Nenhum worker local para encerrar.')
+        name = active[-1]
+        terminate_process(LOCAL_PROCESSES[name])
+        del LOCAL_PROCESSES[name]
+    # A tarefa permanece atribuída até a concessão expirar, como numa falha de rede.
+    with LOCK:
+        if name in STATE['workers']:
+            STATE['workers'][name] = time.monotonic() - LEASE - 1
+        event(f'{name} encerrado pelo painel.')
+    return name
+
+
+def shutdown_local():
+    global LOCAL_CLOSING
+    with LOCAL_LOCK:
+        LOCAL_CLOSING = True
+        for process in LOCAL_PROCESSES.values():
+            terminate_process(process)
+        LOCAL_PROCESSES.clear()
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def send_data(self, data, status=200, kind='application/json; charset=utf-8'):
         raw=json.dumps(data,ensure_ascii=False,allow_nan=False).encode() if kind.startswith('application/json') else data
         self.send_response(status); self.send_header('Content-Type',kind); self.send_header('Content-Length',str(len(raw))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(raw)
+    def local_controls(self, require_origin=False):
+        # O navegador do coordenador é o único autorizado a iniciar processos.
+        host = self.headers.get('Host', '')
+        allowed = {f'localhost:{PORT}', f'127.0.0.1:{PORT}'}
+        if self.client_address[0] != '127.0.0.1' or host not in allowed:
+            return False
+        origin = self.headers.get('Origin')
+        if require_origin and origin != 'http://' + host:
+            return False
+        return True
+
     def do_GET(self):
         if self.path=='/': self.send_data((ROOT/'index.html').read_bytes(),kind='text/html; charset=utf-8')
-        elif self.path=='/api/status': self.send_data(snapshot())
+        elif self.path=='/api/status':
+            status = snapshot()
+            status.update(local_controls=self.local_controls(), local_workers=managed_workers(), local_limit=LOCAL_LIMIT)
+            self.send_data(status)
         else: self.send_data({'error':'Não encontrado'},404)
     def do_POST(self):
         try:
+            if self.path in ('/api/local/start', '/api/local/stop') and not self.local_controls(require_origin=True):
+                self.send_data({'error':'Use o painel local em http://localhost:'+str(PORT)},403)
+                return
             size=int(self.headers.get('Content-Length','0'))
             if not 0<size<=100000: raise ValueError('Tamanho inválido')
             data=json.loads(self.rfile.read(size))
             if self.path=='/api/start':
                 if data['mode'] not in ('live','demo'): raise ValueError('Modo inválido')
                 self.send_data({'ok':start(data['mode'], data.get('presentation', False))})
+            elif self.path=='/api/local/start':
+                self.send_data({'ok':True,'name':launch_local()})
+            elif self.path=='/api/local/stop':
+                self.send_data({'ok':True,'name':stop_local()})
             elif self.path=='/api/claim': self.send_data({'task':claim(str(data['worker'])[:80])})
             elif self.path=='/api/result': self.send_data({'ok':complete(data)})
             else: self.send_data({'error':'Não encontrado'},404)
         except (ValueError, KeyError, TypeError) as exc: self.send_data({'error':str(exc)},400)
+        except OSError as exc: self.send_data({'error':str(exc)},500)
 
 
 def run_worker(url,name,fail_once=False):
@@ -252,22 +336,15 @@ def main():
             url=f'http://localhost:{PORT}'
             print(f'Painel: {url}',flush=True)
             print('IPs para outros PCs: '+(', '.join(LAN_IPS) or 'consulte ipconfig'),flush=True)
-            child=None
             try:
                 if args.local_worker:
-                    child=subprocess.Popen([sys.executable, str(ROOT/'dwa.py'), 'worker', url, '--name', socket.gethostname()+' (local)'])
+                    launch_local()
                 if args.open_browser:
                     threading.Thread(target=webbrowser.open,args=(url,),daemon=True).start()
                 server.serve_forever()
             finally:
                 server.server_close()
-                if child is not None and child.poll() is None:
-                    child.terminate()
-                    try:
-                        child.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        child.kill()
-                        child.wait()
+                shutdown_local()
         else: run_worker(args.url,args.name,args.fail_once)
     except KeyboardInterrupt: pass
 

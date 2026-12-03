@@ -11,12 +11,15 @@
 <div class="stage" id="stage-workers"><b>3. Workers</b><span id="flow-workers">Aguardando conexões</span></div><span class="arrow" aria-hidden="true">→</span>
 <div class="stage" id="stage-results"><b>4. Consolidação</b><span id="flow-results">Coordenador agrega os resultados para este painel</span></div></div>
 <p class="flow-status" id="flow-status" aria-live="polite">Inicie uma análise para acompanhar o fluxo.</p>
+<div class="actions" style="align-items:center"><button id="launch-worker" disabled>+ Iniciar worker local</button><button class="secondary" id="stop-worker" disabled>Encerrar último worker local</button><span id="local-count" class="muted"></span></div>
+<p class="muted">Cada clique inicia um processo Python independente neste computador, não uma máquina virtual nem uma simulação. Encerre um worker durante a análise para demonstrar a recuperação de uma tarefa. Se ele estava executando, a tarefa retorna à fila após até 8 segundos. Os controles funcionam somente no painel do coordenador (localhost).</p>
+<p id="local-message" class="notice" role="status"></p>
 <div class="workergrid" id="worker-cards"></div>
-<details class="guide" open><summary>+ Como adicionar outro worker</summary><p><b>Mesmo computador:</b> abra <code>INICIAR_WORKER.bat</code>, deixe o endereço em branco e dê um nome diferente, como Worker-2.</p><p><b>Outro computador:</b> conecte à mesma rede, extraia este projeto e abra <code>INICIAR_WORKER.bat</code>. Informe um dos IPv4 do coordenador abaixo (sem http ou porta) e um nome exclusivo.</p><p id="lan-addresses">Identificando IPs do coordenador...</p><div class="actions"><button class="secondary" id="copy-ip" type="button" disabled>Copiar primeiro IP</button><span id="copy-status" class="muted" role="status"></span></div><p class="muted">Se houver mais de um endereço, confira o adaptador Wi-Fi/Ethernet com ipconfig. Autorize Python no firewall da rede privada se necessário. A porta padrão é 8000. O novo worker aparecerá automaticamente neste painel.</p></details>
+<details class="guide" open><summary>+ Como adicionar outro worker</summary><p><b>Mesmo computador:</b> use o botão Iniciar worker local acima. Alternativamente, abra <code>INICIAR_WORKER.bat</code>, deixe o endereço em branco e informe um nome exclusivo.</p><p><b>Outro computador:</b> conecte à mesma rede, extraia este projeto e abra <code>INICIAR_WORKER.bat</code>. Informe um dos IPv4 do coordenador abaixo (sem http ou porta) e um nome exclusivo.</p><p id="lan-addresses">Identificando IPs do coordenador...</p><div class="actions"><button class="secondary" id="copy-ip" type="button" disabled>Copiar primeiro IP</button><span id="copy-status" class="muted" role="status"></span></div><p class="muted">Se houver mais de um endereço, confira o adaptador Wi-Fi/Ethernet com ipconfig. Autorize Python no firewall da rede privada se necessário. A porta padrão é 8000. O novo worker aparecerá automaticamente neste painel.</p></details>
 </section>
 <section class="panel"><h2>Processamento <span class="muted" id="phase"></span></h2><div class="metrics"><div class="metric">Nós online<strong id="nodes">0</strong></div><div class="metric">Tarefas concluídas<strong id="done">0/0</strong></div><div class="metric">Tarefas em execução<strong id="assigned">0</strong></div><div class="metric">Tarefas recuperadas<strong id="recovered">0</strong></div></div><div class="bar"><div id="progress" style="width:0%"></div></div><p class="muted" id="details"></p></section>
 <section class="panel"><h2>Distribuição de tarefas por cidade e mês</h2><p class="muted">Cada célula representa uma tarefa real. Passe o mouse, toque ou use Tab para ver seu responsável e tentativas.</p><div class="legend"><span><i class="swatch pending"></i>Na fila</span><span><i class="swatch assigned"></i>Em execução</span><span><i class="swatch done"></i>Concluída</span><span><i class="swatch recovered"></i>Recuperada / nova tentativa</span></div><div class="scroll"><div class="taskgrid" id="task-grid"></div></div><p class="muted" id="task-info" aria-live="polite">Inicie uma análise para preencher a grade.</p></section>
-<section class="panel"><h2>Computadores conectados</h2><div class="scroll"><table><thead><tr><th>Worker</th><th>Estado</th><th>Em execução</th><th>Concluídas</th></tr></thead><tbody id="workers"></tbody></table></div></section>
+<section class="panel"><h2>Workers conectados (processos locais ou computadores remotos)</h2><div class="scroll"><table><thead><tr><th>Worker</th><th>Estado</th><th>Em execução</th><th>Concluídas</th></tr></thead><tbody id="workers"></tbody></table></div></section>
 <section class="panel"><h2>Resultados meteorológicos</h2><p class="muted">Resultados parciais são atualizados conforme os workers terminam cada mês. Precipitação em mm; temperatura em °C.</p><div class="scroll"><table><thead><tr><th>Cidade</th><th>Meses</th><th>Média °C</th><th>Mín. °C</th><th>Máx. °C</th><th>Chuva mm</th><th>Registros válidos</th></tr></thead><tbody id="cities"></tbody></table></div></section>
 <section class="panel"><h2>Eventos da rede</h2><pre id="events">Aguardando análise...</pre></section><footer>Projeto acadêmico · HTTP/JSON · Coordenador e workers Python · Open-Meteo / dados sintéticos identificados.</footer></main><script>
 const $=id=>document.getElementById(id);const text=(id,value)=>$(id).textContent=value;
@@ -52,7 +55,30 @@ function drawWorkers(s){
   const bar=node('div','bar'),fill=node('div');fill.style.width=(s.total?100*w.done/s.total:0)+'%';bar.append(fill);card.append(bar);root.append(card)
  }
 }
+let localBusy=false, lastLocalState=null;
+function localButtons(s){
+ lastLocalState=s;
+ const n=(s.local_workers||[]).length, allowed=s.local_controls===true;
+ $('launch-worker').disabled=localBusy||!allowed||n>=s.local_limit;
+ $('stop-worker').disabled=localBusy||!allowed||n===0;
+ text('local-count',allowed?n+' / '+s.local_limit+' processos locais ativos':'Controles disponíveis apenas em localhost');
+}
+async function localAction(action){
+ if(localBusy)return;
+ localBusy=true;if(lastLocalState)localButtons(lastLocalState);
+ try{
+  const response=await fetch('/api/local/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  const data=await response.json();
+  if(!response.ok||!data.ok)throw Error(data.error||'Falha na operação.');
+  text('local-message',action==='start'?data.name+' iniciado. Aguardando conexão...':data.name+' encerrado. Tarefas interrompidas serão recuperadas.');
+  await update();
+ }catch(e){text('local-message',e.message)}
+ finally{localBusy=false;if(lastLocalState)localButtons(lastLocalState)}
+}
+$('launch-worker').onclick=()=>localAction('start');
+$('stop-worker').onclick=()=>localAction('stop');
 function drawFlow(s){
+ localButtons(s);
  ips=s.addresses||[];text('lan-addresses',ips.length?'IPv4 do coordenador: '+ips.join(' / '):'IP não detectado. No computador principal, use ipconfig.');$('copy-ip').disabled=!ips.length;
  text('flow-source',s.source||(s.phase==='loading'?'Coletando dados...':'Open-Meteo ou dados offline'));
  text('flow-queue',s.total?s.pending+' na fila · '+s.total+' tarefas':'Divide e organiza a fila');
@@ -66,5 +92,5 @@ function drawFlow(s){
  drawTasks(s.tasks||[]);drawWorkers(s);
 }
 $('copy-ip').onclick=async()=>{try{await navigator.clipboard.writeText(ips[0]);text('copy-status','IP copiado.')}catch(e){text('copy-status','Copie manualmente: '+ips[0])}};
-async function update(){try{const r=await fetch('/api/status');if(!r.ok)throw Error('Coordenador indisponível');const s=await r.json();drawFlow(s);$('pace').disabled=['loading','running'].includes(s.phase);$('live').disabled=$('demo').disabled=['loading','running'].includes(s.phase);text('phase',({idle:'Aguardando',loading:'Coletando dados',running:'Em execução',done:'Concluído',error:'Erro'})[s.phase]);text('source',s.source||'');text('error',s.error||'');text('nodes',s.workers.filter(w=>w.online).length);text('done',`${s.done}/${s.total}`);text('assigned',s.assigned);text('recovered',s.recovered);$('progress').style.width=(s.total?100*s.done/s.total:0)+'%';text('details',`${s.pending} na fila${s.elapsed===null?'':` · processamento: ${s.elapsed} s (sem coleta)`}`);rows('workers',s.workers,[w=>w.name,w=>w.online?'Online':'Offline',w=>w.working,w=>w.done]);rows('cities',s.cities,[c=>c.city,c=>`${c.months}/12`,c=>c.mean,c=>c.minimum,c=>c.maximum,c=>c.rain,c=>c.count]);text('events',s.events.slice().reverse().join('\n')||'Aguardando análise...')}catch(e){text('error','Sem conexão com o coordenador.')}}async function poll(){await update();setTimeout(poll,250)}poll();
+async function update(){try{const r=await fetch('/api/status');if(!r.ok)throw Error('Coordenador indisponível');const s=await r.json();drawFlow(s);$('pace').disabled=['loading','running'].includes(s.phase);$('live').disabled=$('demo').disabled=['loading','running'].includes(s.phase);text('phase',({idle:'Aguardando',loading:'Coletando dados',running:'Em execução',done:'Concluído',error:'Erro'})[s.phase]);text('source',s.source||'');text('error',s.error||'');text('nodes',s.workers.filter(w=>w.online).length);text('done',`${s.done}/${s.total}`);text('assigned',s.assigned);text('recovered',s.recovered);$('progress').style.width=(s.total?100*s.done/s.total:0)+'%';text('details',`${s.pending} na fila${s.elapsed===null?'':` · processamento: ${s.elapsed} s (sem coleta)`}`);rows('workers',s.workers,[w=>w.name,w=>w.online?'Online':'Offline',w=>w.working,w=>w.done]);rows('cities',s.cities,[c=>c.city,c=>`${c.months}/12`,c=>c.mean,c=>c.minimum,c=>c.maximum,c=>c.rain,c=>c.count]);text('events',s.events.slice().reverse().join('\n')||'Aguardando análise...')}catch(e){text('error','Sem conexão com o coordenador.');$('launch-worker').disabled=$('stop-worker').disabled=true}}async function poll(){await update();setTimeout(poll,250)}poll();
 </script></body></html>
