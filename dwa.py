@@ -1,0 +1,236 @@
+"""Distributed Weather Analytics — Python 3.9+, somente biblioteca padrão."""
+import argparse
+import calendar
+import datetime as dt
+import json
+import math
+import random
+import socket
+import statistics
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+YEAR = 2024
+LEASE = 8
+CITIES = [('São Paulo',-23.55,-46.63),('Rio de Janeiro',-22.91,-43.17),('Curitiba',-25.43,-49.27),('Recife',-8.05,-34.88),('Brasília',-15.79,-47.88),('Manaus',-3.12,-60.02)]
+CACHE = ROOT / 'cache-open-meteo-2024.json'
+FIELDS = ('temperature_2m','precipitation')
+LOCK = threading.Lock()
+STATE = dict(phase='idle', source=None, error=None, tasks={}, workers={}, events=[], recovered=0, started=None, elapsed=None)
+
+
+def request(url, data=None, timeout=12):
+    body = None if data is None else json.dumps(data, allow_nan=False).encode()
+    req = urllib.request.Request(url, data=body, headers={'Content-Type':'application/json','User-Agent':'DWA-academic/1.0'})
+    with urllib.request.urlopen(req, timeout=timeout) as res:
+        return json.load(res)
+
+
+def live_data():
+    if CACHE.exists():
+        try:
+            data = json.loads(CACHE.read_text(encoding='utf-8'))
+            if len(data) == len(CITIES) and all(len(x['time']) == 8784 and all(len(x[k]) == 8784 for k in FIELDS) for x in data):
+                return data, 'Open-Meteo (cache local)'
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    params = dict(latitude=','.join(str(c[1]) for c in CITIES), longitude=','.join(str(c[2]) for c in CITIES), start_date=f'{YEAR}-01-01', end_date=f'{YEAR}-12-31', hourly=','.join(FIELDS), timezone='GMT')
+    result = request('https://archive-api.open-meteo.com/v1/archive?' + urllib.parse.urlencode(params), timeout=60)
+    if not isinstance(result,list) or len(result)!=len(CITIES):
+        raise ValueError('A API não retornou as seis localidades esperadas.')
+    data = [x['hourly'] for x in result]
+    if not all(len(x['time']) == 8784 and all(len(x[k]) == 8784 for k in FIELDS) for x in data):
+        raise ValueError('Séries horárias incompletas.')
+    try:
+        CACHE.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+    except OSError:
+        pass
+    return data, 'Open-Meteo (dados históricos)'
+
+
+def demo_data():
+    rng = random.Random(2024)
+    times = [(dt.datetime(YEAR,1,1)+dt.timedelta(hours=i)).isoformat(timespec='minutes') for i in range(8784)]
+    data = []
+    for _,lat,_ in CITIES:
+        temp, rain = [], []
+        for i in range(len(times)):
+            base = 29-abs(lat)*0.25
+            season = 3*math.cos(2*math.pi*i/8784)
+            daily = 4*math.sin(2*math.pi*(i%24-8)/24)
+            temp.append(round(base+season+daily+rng.uniform(-3,3),1))
+            rain.append(round(rng.uniform(0,8),1) if rng.random()<0.08 else 0)
+        data.append({'time':times, 'temperature_2m':temp, 'precipitation':rain})
+    return data, 'DEMONSTRAÇÃO — dados sintéticos (não meteorologia real)'
+
+
+def event(message):
+    STATE['events'].append(time.strftime('%H:%M:%S')+'  '+message)
+    STATE['events'] = STATE['events'][-150:]
+
+
+def prepare(mode):
+    try:
+        data, source = live_data() if mode=='live' else demo_data()
+        tasks = {}
+        for (city,_,_), series in zip(CITIES,data):
+            offset=0
+            for month in range(1,13):
+                end=offset+calendar.monthrange(YEAR,month)[1]*24
+                key=f'{city}-{month:02d}'
+                tasks[key] = dict(id=key, city=city, month=month, temperature=series['temperature_2m'][offset:end], rain=series['precipitation'][offset:end], status='pending', attempt=0)
+                offset=end
+        with LOCK:
+            STATE.update(phase='running', source=source, tasks=tasks, started=time.monotonic())
+            event(f'{len(tasks)} tarefas prontas para processamento.')
+    except Exception as exc:
+        with LOCK:
+            STATE.update(phase='error', error=str(exc))
+            event('Falha na coleta. Use a demonstração offline ou tente novamente.')
+
+
+def start(mode):
+    with LOCK:
+        if STATE['phase'] in ('loading','running'):
+            return False
+        STATE.update(phase='loading', source=None, error=None, tasks={}, events=[], recovered=0, started=None, elapsed=None)
+        event('Preparando dados da API...' if mode=='live' else 'Preparando dados sintéticos...')
+    threading.Thread(target=prepare,args=(mode,),daemon=True).start()
+    return True
+
+
+def recover():
+    now=time.monotonic()
+    for task in STATE['tasks'].values():
+        if task['status']=='assigned' and task['deadline']<=now:
+            task['status']='pending'
+            STATE['recovered']+=1
+            event(f"Tarefa recuperada: {task['id']} (de {task['worker']}).")
+
+
+def claim(worker):
+    with LOCK:
+        now=time.monotonic()
+        if worker not in STATE['workers'] or now-STATE['workers'][worker]>LEASE:
+            event(f'{worker} conectado.')
+        STATE['workers'][worker]=now
+        recover()
+        for task in STATE['tasks'].values():
+            if task['status']=='pending':
+                token=uuid.uuid4().hex
+                task.update(status='assigned',worker=worker,token=token,deadline=now+LEASE,attempt=task['attempt']+1)
+                event(f"{worker} recebeu {task['id']}.")
+                return {k:task[k] for k in ('id','city','month','temperature','rain','token')}
+        return None
+
+
+def calculate(task):
+    temps=[x for x in task['temperature'] if x is not None and math.isfinite(x)]
+    rain=[x for x in task['rain'] if x is not None and math.isfinite(x)]
+    return dict(count=len(temps), temp_sum=sum(temps), min=min(temps) if temps else None, max=max(temps) if temps else None, rain_sum=sum(rain), rain_count=len(rain))
+
+
+def complete(data):
+    with LOCK:
+        recover()
+        task=STATE['tasks'].get(data['id'])
+        if not task or task.get('token')!=data['token'] or task.get('worker')!=data['worker']:
+            return False
+        if task['status']=='done':
+            return True
+        if task['status']!='assigned':
+            return False
+        task.update(status='done', result=data['result'])
+        STATE['workers'][data['worker']]=time.monotonic()
+        event(f"{data['worker']} concluiu {task['id']}.")
+        if all(t['status']=='done' for t in STATE['tasks'].values()):
+            STATE.update(phase='done',elapsed=round(time.monotonic()-STATE['started'],3))
+            event('Análise concluída.')
+        return True
+
+
+def snapshot():
+    with LOCK:
+        recover()
+        tasks=list(STATE['tasks'].values())
+        done=[t for t in tasks if t['status']=='done']
+        counts=Counter(t['worker'] for t in done)
+        now=time.monotonic()
+        cities=[]
+        for city,_,_ in CITIES:
+            rows=[t['result'] for t in done if t['city']==city]
+            if not rows: continue
+            count=sum(r['count'] for r in rows)
+            lows=[r['min'] for r in rows if r['min'] is not None]
+            highs=[r['max'] for r in rows if r['max'] is not None]
+            cities.append(dict(city=city, months=len(rows), mean=round(sum(r['temp_sum'] for r in rows)/count,2) if count else None, minimum=min(lows) if lows else None, maximum=max(highs) if highs else None, rain=round(sum(r['rain_sum'] for r in rows),2) if any(r['rain_count'] for r in rows) else None, count=count))
+        return dict(phase=STATE['phase'], source=STATE['source'],error=STATE['error'],total=len(tasks),done=len(done),pending=sum(t['status']=='pending' for t in tasks),assigned=sum(t['status']=='assigned' for t in tasks),recovered=STATE['recovered'],elapsed=STATE['elapsed'],workers=[dict(name=w,online=now-last<=LEASE,done=counts[w],working=sum(t['status']=='assigned' and t['worker']==w for t in tasks)) for w,last in STATE['workers'].items()],cities=cities,events=STATE['events'][-100:])
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def send_data(self, data, status=200, kind='application/json; charset=utf-8'):
+        raw=json.dumps(data,ensure_ascii=False,allow_nan=False).encode() if kind.startswith('application/json') else data
+        self.send_response(status); self.send_header('Content-Type',kind); self.send_header('Content-Length',str(len(raw))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(raw)
+    def do_GET(self):
+        if self.path=='/': self.send_data((ROOT/'index.html').read_bytes(),kind='text/html; charset=utf-8')
+        elif self.path=='/api/status': self.send_data(snapshot())
+        else: self.send_data({'error':'Não encontrado'},404)
+    def do_POST(self):
+        try:
+            size=int(self.headers.get('Content-Length','0'))
+            if not 0<size<=100000: raise ValueError('Tamanho inválido')
+            data=json.loads(self.rfile.read(size))
+            if self.path=='/api/start':
+                if data['mode'] not in ('live','demo'): raise ValueError('Modo inválido')
+                self.send_data({'ok':start(data['mode'])})
+            elif self.path=='/api/claim': self.send_data({'task':claim(str(data['worker'])[:80])})
+            elif self.path=='/api/result': self.send_data({'ok':complete(data)})
+            else: self.send_data({'error':'Não encontrado'},404)
+        except (ValueError, KeyError, TypeError) as exc: self.send_data({'error':str(exc)},400)
+
+
+def run_worker(url,name,fail_once=False):
+    url=url.rstrip('/')
+    if '://' not in url: url='http://'+url
+    print(f'{name} → {url}',flush=True)
+    while True:
+        try:
+            task=request(url+'/api/claim',{'worker':name})['task']
+            if not task:
+                time.sleep(.35); continue
+            print('Processando:',task['id'],flush=True)
+            if fail_once:
+                print('Falha simulada: encerrando antes de devolver o resultado.',flush=True)
+                return
+            result=calculate(task)
+            accepted=request(url+'/api/result',dict(id=task['id'],token=task['token'],worker=name,result=result))['ok']
+            print('Concluído' if accepted else 'Tarefa expirada; resultado descartado',flush=True)
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            print(f'Conexão indisponível: {exc}. Tentando novamente...',flush=True)
+            time.sleep(2)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    sub=parser.add_subparsers(dest='role',required=True)
+    p=sub.add_parser('server'); p.add_argument('--port',type=int,default=8000)
+    p=sub.add_parser('worker'); p.add_argument('url'); p.add_argument('--name',default=socket.gethostname()); p.add_argument('--fail-once',action='store_true')
+    args=parser.parse_args()
+    try:
+        if args.role=='server':
+            server=ThreadingHTTPServer(('0.0.0.0',args.port),Handler)
+            print(f'Painel: http://localhost:{args.port} | Para outros PCs, use o IPv4 deste computador (ipconfig).',flush=True)
+            server.serve_forever()
+        else: run_worker(args.url,args.name,args.fail_once)
+    except KeyboardInterrupt: pass
+
+if __name__=='__main__': main()

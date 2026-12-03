@@ -1,0 +1,3 @@
+__pycache__/
+*.py[cod]
+cache-open-meteo-2024.json
