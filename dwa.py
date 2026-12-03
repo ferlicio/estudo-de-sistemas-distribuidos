@@ -4,6 +4,7 @@ import calendar
 import datetime as dt
 import json
 import math
+import os
 import random
 import socket
 import subprocess
@@ -203,7 +204,10 @@ def launch_local():
             raise ValueError(f'Limite de {LOCAL_LIMIT} workers locais.')
         LOCAL_SEQUENCE += 1
         name = f'Local-{LOCAL_SEQUENCE}'
-        process = subprocess.Popen([sys.executable, str(ROOT/'dwa.py'), 'worker', f'http://127.0.0.1:{PORT}', '--name', name], stdin=subprocess.DEVNULL)
+        # No Windows, cada processo possui seu próprio console. O Popen continua
+        # apontando diretamente para o worker, permitindo encerrá-lo pelo painel.
+        options = {'creationflags': subprocess.CREATE_NEW_CONSOLE} if os.name == 'nt' else {}
+        process = subprocess.Popen([sys.executable, str(ROOT/'dwa.py'), 'worker', f'http://127.0.0.1:{PORT}', '--name', name, '--managed'], **options)
         LOCAL_PROCESSES[name] = process
         return name
 
@@ -288,26 +292,61 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as exc: self.send_data({'error':str(exc)},500)
 
 
-def run_worker(url,name,fail_once=False):
+def run_worker(url,name,fail_once=False,managed=False):
     url=url.rstrip('/')
     if '://' not in url: url='http://'+url
-    print(f'{name} → {url}',flush=True)
+    if os.name == 'nt':
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleTitleW('DWA - '+name)
+
+    def log(message):
+        print(f"[{time.strftime('%H:%M:%S')}] [{name}] {message}",flush=True)
+
+    print('='*60,flush=True)
+    print(f'DISTRIBUTED WEATHER ANALYTICS | WORKER {name}',flush=True)
+    print(f'Computador: {socket.gethostname()} | PID: {os.getpid()}',flush=True)
+    print(f'Coordenador: {url}',flush=True)
+    print('Ctrl+C ou feche esta janela para encerrar o worker.',flush=True)
+    print('='*60,flush=True)
+    connected=False
+    idle=False
+    last_contact=time.monotonic()
     while True:
         try:
             task=request(url+'/api/claim',{'worker':name})['task']
+            last_contact=time.monotonic()
+            if not connected:
+                log('Conectado ao coordenador via HTTP.')
+                connected=True
             if not task:
-                time.sleep(.35); continue
-            print('Processando:',task['id'],flush=True)
+                if not idle:
+                    log('Aguardando tarefas...')
+                    idle=True
+                time.sleep(.35)
+                continue
+            idle=False
+            log(f"Tarefa recebida: {task['id']} | {len(task['temperature'])} registros horários")
             if fail_once:
-                print('Falha simulada: encerrando antes de devolver o resultado.',flush=True)
+                log('Falha simulada: encerrando antes de devolver o resultado.')
                 return
             if task.get('presentation'):
                 time.sleep(PRESENTATION_DELAY)  # Cadência didática; não é benchmark.
             result=calculate(task)
+            mean=f"{result['temp_sum']/result['count']:.2f} °C" if result['count'] else 'sem dados'
+            low=f"{result['min']:.1f} °C" if result['min'] is not None else 'sem dados'
+            high=f"{result['max']:.1f} °C" if result['max'] is not None else 'sem dados'
+            rain=f"{result['rain_sum']:.2f} mm" if result['rain_count'] else 'sem dados'
+            log(f"Calculado: média {mean} | mín. {low} | máx. {high} | chuva {rain}")
             accepted=request(url+'/api/result',dict(id=task['id'],token=task['token'],worker=name,result=result))['ok']
-            print('Concluído' if accepted else 'Tarefa expirada; resultado descartado',flush=True)
+            last_contact=time.monotonic()
+            log('Resultado enviado e aceito pelo coordenador.' if accepted else 'Tarefa expirada; resultado descartado.')
         except (OSError, ValueError, urllib.error.URLError) as exc:
-            print(f'Conexão indisponível: {exc}. Tentando novamente...',flush=True)
+            connected=False
+            idle=False
+            if managed and time.monotonic()-last_contact>=15:
+                log('Coordenador indisponível há 15 segundos ou mais. Encerrando worker local.')
+                return
+            log(f'Conexão indisponível: {exc}. Tentando novamente...')
             time.sleep(2)
 
 
@@ -326,7 +365,7 @@ def main():
     sub=parser.add_subparsers(dest='role',required=True)
     p=sub.add_parser('server'); p.add_argument('--port',type=int,default=8000)
     p.add_argument('--open-browser',action='store_true'); p.add_argument('--local-worker',action='store_true')
-    p=sub.add_parser('worker'); p.add_argument('url'); p.add_argument('--name',default=socket.gethostname()); p.add_argument('--fail-once',action='store_true')
+    p=sub.add_parser('worker'); p.add_argument('url'); p.add_argument('--name',default=socket.gethostname()); p.add_argument('--fail-once',action='store_true'); p.add_argument('--managed',action='store_true',help=argparse.SUPPRESS)
     args=parser.parse_args()
     try:
         if args.role=='server':
@@ -345,7 +384,7 @@ def main():
             finally:
                 server.server_close()
                 shutdown_local()
-        else: run_worker(args.url,args.name,args.fail_once)
+        else: run_worker(args.url,args.name,args.fail_once,args.managed)
     except KeyboardInterrupt: pass
 
 if __name__=='__main__': main()

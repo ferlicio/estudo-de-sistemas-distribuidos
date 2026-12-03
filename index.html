@@ -12,7 +12,7 @@
 <div class="stage" id="stage-results"><b>4. Consolidação</b><span id="flow-results">Coordenador agrega os resultados para este painel</span></div></div>
 <p class="flow-status" id="flow-status" aria-live="polite">Inicie uma análise para acompanhar o fluxo.</p>
 <div class="actions" style="align-items:center"><button id="launch-worker" disabled>+ Iniciar worker local</button><button class="secondary" id="stop-worker" disabled>Encerrar último worker local</button><span id="local-count" class="muted"></span></div>
-<p class="muted">Cada clique inicia um processo Python independente neste computador, não uma máquina virtual nem uma simulação. Encerre um worker durante a análise para demonstrar a recuperação de uma tarefa. Se ele estava executando, a tarefa retorna à fila após até 8 segundos. Os controles funcionam somente no painel do coordenador (localhost).</p>
+<p class="muted">Cada clique inicia um processo Python independente neste computador. No Windows, ele abre uma janela de terminal própria com PID, tarefas e resultados reais. Não é uma máquina virtual nem uma simulação. Feche o terminal de um worker ou encerre-o pelo painel durante a análise para demonstrar a recuperação de uma tarefa. Se ele estava executando, a tarefa retorna à fila após até 8 segundos. Os controles funcionam somente no painel do coordenador (localhost).</p>
 <p id="local-message" class="notice" role="status"></p>
 <div class="workergrid" id="worker-cards"></div>
 <details class="guide" open><summary>+ Como adicionar outro worker</summary><p><b>Mesmo computador:</b> use o botão Iniciar worker local acima. Alternativamente, abra <code>INICIAR_WORKER.bat</code>, deixe o endereço em branco e informe um nome exclusivo.</p><p><b>Outro computador:</b> conecte à mesma rede, extraia este projeto e abra <code>INICIAR_WORKER.bat</code>. Informe um dos IPv4 do coordenador abaixo (sem http ou porta) e um nome exclusivo.</p><p id="lan-addresses">Identificando IPs do coordenador...</p><div class="actions"><button class="secondary" id="copy-ip" type="button" disabled>Copiar primeiro IP</button><span id="copy-status" class="muted" role="status"></span></div><p class="muted">Se houver mais de um endereço, confira o adaptador Wi-Fi/Ethernet com ipconfig. Autorize Python no firewall da rede privada se necessário. A porta padrão é 8000. O novo worker aparecerá automaticamente neste painel.</p></details>
@@ -70,7 +70,7 @@ async function localAction(action){
   const response=await fetch('/api/local/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   const data=await response.json();
   if(!response.ok||!data.ok)throw Error(data.error||'Falha na operação.');
-  text('local-message',action==='start'?data.name+' iniciado. Aguardando conexão...':data.name+' encerrado. Tarefas interrompidas serão recuperadas.');
+  text('local-message',action==='start'?data.name+' iniciado. Confira o terminal do worker no Windows. Aguardando conexão...':data.name+' encerrado. Tarefas interrompidas serão recuperadas.');
   await update();
  }catch(e){text('local-message',e.message)}
  finally{localBusy=false;if(lastLocalState)localButtons(lastLocalState)}
